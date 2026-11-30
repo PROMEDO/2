@@ -2067,6 +2067,64 @@ export function migrateBrandInStore(store: StoreData, syncRemote = false): void 
     changed = true;
   }
 
+  if (!store['migrations/dedupe_primary_owner_single_account_v1']) {
+    const normOwnerPhone = (val: unknown): string => {
+      const d = String(val || '').replace(/\D/g, '');
+      if (d.startsWith('964') && d.length >= 13) return `0${d.slice(3)}`;
+      if (d.length === 10 && d.startsWith('7')) return `0${d}`;
+      return d;
+    };
+    const primaryKeys: Array<{ key: string; id: string; rec: Record<string, unknown> }> = [];
+    for (const [k, v] of Object.entries(store)) {
+      if (!k.startsWith('accounts/') || !v || typeof v !== 'object') continue;
+      const id = k.slice('accounts/'.length);
+      const rec = v as Record<string, unknown>;
+      const matches =
+        id === 'acc_admin_owner' ||
+        [rec.phone, rec.ph, rec.u, rec.username, rec.em, rec.e].some(
+          (c) => normOwnerPhone(c) === '07711448594'
+        );
+      if (matches) {
+        primaryKeys.push({ key: k, id, rec });
+      }
+    }
+    if (primaryKeys.length > 0) {
+      const canonical = primaryKeys.find((x) => x.id === 'acc_admin_owner')?.rec || primaryKeys[0].rec;
+      const singleOwnerAcc: Record<string, unknown> = {
+        ...canonical,
+        id: 'acc_admin_owner',
+        u: '07711448594',
+        username: '07711448594',
+        phone: '07711448594',
+        ph: '07711448594',
+        em: '07711448594',
+        n: 'مدير المنصة',
+        projectName: 'إدارة المنصة',
+        r: 'admin',
+        role: 'owner',
+        admin: true,
+        active: true,
+        isActive: true,
+        isProtected: true,
+      };
+      delete singleOwnerAcc.rid;
+      delete singleOwnerAcc.extraRids;
+      delete singleOwnerAcc.projectType;
+      store['accounts/acc_admin_owner'] = singleOwnerAcc;
+      diffPut['accounts/acc_admin_owner'] = singleOwnerAcc;
+      for (const item of primaryKeys) {
+        if (item.id !== 'acc_admin_owner') {
+          delete store[item.key];
+          deletedSampleKeys.push(item.key);
+        }
+      }
+      changed = true;
+    }
+    store['migrations/dedupe_primary_owner_single_account_v1'] = true;
+    diffPut['migrations/dedupe_primary_owner_single_account_v1'] = true;
+    changed = true;
+  }
+
   if (!store['migrations/remove_free_plan_v1']) {
     const curHome = (store['settings/home'] as HomeSettings | undefined) || DEFAULT_HOME;
     const curPricing = { ...(curHome.pricing || DEFAULT_HOME.pricing) } as Record<string, unknown>;

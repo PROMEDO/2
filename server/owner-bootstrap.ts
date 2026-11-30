@@ -214,13 +214,16 @@ export async function ensurePrimaryPlatformOwnerAccount(options?: {
 
   inFlightPromote = (async () => {
     try {
-      const [accountsRes, restsRes] = await Promise.all([
+      const [accountsRes, restsRes, staffRes] = await Promise.all([
         readPrefixFromStore<Record<string, unknown>>('accounts/', {
           force: options?.forceRead !== false,
         }),
         readPrefixFromStore<Record<string, unknown>>('restaurants/', {
           force: options?.forceRead !== false,
         }),
+        readPrefixFromStore<Record<string, unknown>>('staff/', {
+          force: options?.forceRead !== false,
+        }).catch(() => ({ items: [] as Array<Record<string, unknown>> })),
       ]);
 
       const matched = accountsRes.items.filter(
@@ -245,12 +248,10 @@ export async function ensurePrimaryPlatformOwnerAccount(options?: {
 
       const ownerRidsToRemove = new Set<string>();
       const matchedIds: string[] = [];
-      let promotedCount = 0;
 
       for (const acc of matched) {
         const accId = String(acc.id || '').trim();
-        if (!accId) continue;
-        matchedIds.push(accId);
+        if (accId) matchedIds.push(accId);
 
         const accRid = String(acc.rid || '').trim();
         if (accRid && accRid !== 'demo' && !ridsOwnedByOthers.has(accRid)) {
@@ -264,66 +265,6 @@ export async function ensurePrimaryPlatformOwnerAccount(options?: {
             }
           }
         }
-
-        const hasStrayMenu =
-          Boolean(acc.rid) ||
-          (Array.isArray(acc.extraRids) && acc.extraRids.length > 0) ||
-          Boolean(acc.projectType) ||
-          isPlaceholderOwnerName(acc.n) ||
-          isPlaceholderOwnerName(acc.projectName);
-
-        const alreadyCleanOwner =
-          !hasStrayMenu &&
-          acc.admin === true &&
-          acc.isProtected === true &&
-          String(acc.r || '').trim().toLowerCase() === 'admin' &&
-          String(acc.role || '').trim().toLowerCase() === 'owner' &&
-          acc.active !== false &&
-          acc.roleTitle === PRIMARY_PLATFORM_OWNER_TITLE &&
-          acc.projectName === 'إدارة المنصة' &&
-          hasFullOwnerPermissions(acc.permissions);
-
-        if (alreadyCleanOwner) continue;
-
-        const promotedPayload: Record<string, unknown> = {
-          ...acc,
-          id: accId,
-          n: isPlaceholderOwnerName(acc.n) ? PRIMARY_PLATFORM_OWNER_DISPLAY_NAME : String(acc.n).trim(),
-          projectName: 'إدارة المنصة',
-          r: 'admin',
-          role: 'owner',
-          admin: true,
-          active: true,
-          isActive: true,
-          isProtected: true,
-          roleTitle: PRIMARY_PLATFORM_OWNER_TITLE,
-          permissions: { ...FULL_OWNER_PERMISSIONS },
-          updatedAt: new Date().toISOString(),
-        };
-        delete promotedPayload.rid;
-        delete promotedPayload.extraRids;
-        delete promotedPayload.projectType;
-
-        const res = await upsertRecordInStore(`accounts/${accId}`, promotedPayload);
-        if (res.ok) {
-          promotedCount += 1;
-          console.log(
-            `[PlatformOwner] Standardized menu-free owner account accounts/${accId} (${PRIMARY_PLATFORM_OWNER_PHONE}) (source=${res.source}, persisted=${res.persisted}).`
-          );
-          await recordChangeLog({
-            action: 'تحديث حساب مالك المنصة بدون منيو',
-            entityType: 'accounts',
-            entityId: accId,
-            actor: PRIMARY_PLATFORM_OWNER_PHONE,
-            details: `تعيين الحساب ${PRIMARY_PLATFORM_OWNER_PHONE} كمدير ومالك للمنصة فقط بدون أي منيو`,
-            type: 'auth',
-          }).catch(() => {});
-        } else {
-          console.warn(
-            `[PlatformOwner] Failed to persist owner update for accounts/${accId}:`,
-            res.error || 'unknown error'
-          );
-        }
       }
 
       for (const r of restsRes.items) {
@@ -334,11 +275,177 @@ export async function ensurePrimaryPlatformOwnerAccount(options?: {
         }
       }
 
+      const duplicatePrimaryStaff = staffRes.items.filter(
+        (s) => s.id && accountMatchesPrimaryOwnerPhone(s)
+      );
+
+      const canonicalId = 'acc_admin_owner';
+      const canonicalExisting = matched.find((a) => a.id === canonicalId);
+      const duplicateAccs = matched.filter((a) => a.id && String(a.id) !== canonicalId);
+
+      const hasStrayMenuOnCanonical = Boolean(
+        !canonicalExisting ||
+          canonicalExisting.rid ||
+          (Array.isArray(canonicalExisting.extraRids) && canonicalExisting.extraRids.length > 0) ||
+          canonicalExisting.projectType ||
+          isPlaceholderOwnerName(canonicalExisting.n) ||
+          String(canonicalExisting.n || '').trim() === 'مدير منصة تجريبي' ||
+          isPlaceholderOwnerName(canonicalExisting.projectName)
+      );
+
+      const alreadySingleCleanOwner =
+        matched.length === 1 &&
+        Boolean(canonicalExisting) &&
+        duplicateAccs.length === 0 &&
+        duplicatePrimaryStaff.length === 0 &&
+        ownerRidsToRemove.size === 0 &&
+        !hasStrayMenuOnCanonical &&
+        canonicalExisting!.admin === true &&
+        canonicalExisting!.isProtected === true &&
+        String(canonicalExisting!.r || '').trim().toLowerCase() === 'admin' &&
+        String(canonicalExisting!.role || '').trim().toLowerCase() === 'owner' &&
+        canonicalExisting!.active !== false &&
+        canonicalExisting!.roleTitle === PRIMARY_PLATFORM_OWNER_TITLE &&
+        canonicalExisting!.projectName === 'إدارة المنصة' &&
+        String(canonicalExisting!.phone || '').trim() === PRIMARY_PLATFORM_OWNER_PHONE &&
+        hasFullOwnerPermissions(canonicalExisting!.permissions);
+
+      if (alreadySingleCleanOwner) {
+        return { promotedCount: 0, matchedIds };
+      }
+
+      const getRecencyScore = (rec: Record<string, unknown>): string =>
+        String(rec.updatedAt || rec.createdAt || rec.created || rec.at || '');
+
+      const sortedNewestFirst = [...matched].sort((a, b) => {
+        const tsDiff = getRecencyScore(b).localeCompare(getRecencyScore(a));
+        if (tsDiff !== 0) return tsDiff;
+        if (a.id === canonicalId) return -1;
+        if (b.id === canonicalId) return 1;
+        return 0;
+      });
+
+      const bestScryptAcc = sortedNewestFirst.find((a) => {
+        const pwStr = String(a.pw || a.passwordHash || '').trim();
+        return pwStr.startsWith('$scrypt$');
+      });
+      const bestAnyPwAcc = bestScryptAcc || sortedNewestFirst.find((a) => a.pw || a.passwordHash);
+      const bestTgAcc = sortedNewestFirst.find((a) => a.telegramChatId || a.telegramVerified);
+      const bestNamedAcc = sortedNewestFirst.find((a) => {
+        const nameStr = String(a.n || '').trim();
+        return nameStr && !isPlaceholderOwnerName(nameStr) && nameStr !== 'مدير منصة تجريبي';
+      });
+      const earliestDate = matched
+        .map((a) => String(a.at || a.created || a.createdAt || '').trim().slice(0, 10))
+        .filter((d) => /^\d{4}-\d{2}-\d{2}$/.test(d))
+        .sort()[0];
+
+      const mergedBase = canonicalExisting || sortedNewestFirst[0] || {};
+      const resolvedPw = bestAnyPwAcc?.pw || bestAnyPwAcc?.passwordHash;
+      const promotedPayload: Record<string, unknown> = {
+        ...mergedBase,
+        id: canonicalId,
+        u: PRIMARY_PLATFORM_OWNER_PHONE,
+        username: PRIMARY_PLATFORM_OWNER_PHONE,
+        phone: PRIMARY_PLATFORM_OWNER_PHONE,
+        ph: PRIMARY_PLATFORM_OWNER_PHONE,
+        em: PRIMARY_PLATFORM_OWNER_PHONE,
+        e: PRIMARY_PLATFORM_OWNER_PHONE,
+        n: bestNamedAcc ? String(bestNamedAcc.n).trim() : PRIMARY_PLATFORM_OWNER_DISPLAY_NAME,
+        projectName: 'إدارة المنصة',
+        r: 'admin',
+        role: 'owner',
+        admin: true,
+        active: true,
+        isActive: true,
+        isProtected: true,
+        roleTitle: PRIMARY_PLATFORM_OWNER_TITLE,
+        permissions: { ...FULL_OWNER_PERMISSIONS },
+        at: earliestDate || mergedBase.at || new Date().toISOString().slice(0, 10),
+        created: earliestDate || mergedBase.created || new Date().toISOString().slice(0, 10),
+        updatedAt: new Date().toISOString(),
+        ...(resolvedPw ? { pw: resolvedPw, passwordHash: resolvedPw } : {}),
+        ...(bestTgAcc?.telegramChatId ? { telegramChatId: bestTgAcc.telegramChatId } : {}),
+        ...(bestTgAcc?.telegramUsername ? { telegramUsername: bestTgAcc.telegramUsername } : {}),
+        ...(bestTgAcc?.telegramPhone ? { telegramPhone: bestTgAcc.telegramPhone } : {}),
+        ...(bestTgAcc?.telegramVerified ? { telegramVerified: true } : {}),
+        ...(bestTgAcc?.telegramLinkedAt ? { telegramLinkedAt: bestTgAcc.telegramLinkedAt } : {}),
+      };
+      delete promotedPayload.rid;
+      delete promotedPayload.extraRids;
+      delete promotedPayload.projectType;
+      delete promotedPayload.projectPhone;
+
+      let promotedCount = 0;
+      const saveRes = await upsertRecordInStore(`accounts/${canonicalId}`, promotedPayload);
+      if (saveRes.ok) {
+        promotedCount += 1;
+        console.log(
+          `[PlatformOwner] Consolidated single owner account accounts/${canonicalId} (${PRIMARY_PLATFORM_OWNER_PHONE}) (source=${saveRes.source}, persisted=${saveRes.persisted}).`
+        );
+      } else {
+        console.warn(
+          `[PlatformOwner] Failed to persist canonical owner account/${canonicalId}:`,
+          saveRes.error || 'unknown error'
+        );
+      }
+
+      if (duplicateAccs.length > 0 || duplicatePrimaryStaff.length > 0) {
+        const deletedAccountIds = new Set(duplicateAccs.map((a) => String(a.id)));
+        // Keep active owner sessions valid by migrating their accountId to canonicalId before deleting dupes
+        const sessionsRes = await readPrefixFromStore<Record<string, unknown>>('user_sessions/', {
+          force: false,
+        }).catch(() => ({ items: [] as Array<Record<string, unknown>> }));
+        for (const sesRec of sessionsRes.items) {
+          const sesObj = (sesRec.session && typeof sesRec.session === 'object'
+            ? sesRec.session
+            : null) as Record<string, unknown> | null;
+          if (!sesObj || !sesRec.id) continue;
+          if (deletedAccountIds.has(String(sesObj.accountId || ''))) {
+            await upsertRecordInStore(`user_sessions/${String(sesRec.id)}`, {
+              ...sesRec,
+              session: {
+                ...sesObj,
+                accountId: canonicalId,
+                rid: sesObj.impersonating ? sesObj.rid : undefined,
+                personalRid: undefined,
+                role: 'owner',
+                admin: true,
+              },
+            }).catch(() => null);
+          }
+        }
+
+        await Promise.all([
+          ...duplicateAccs.map((dup) =>
+            deleteRecordPhysicallyFromStore(`accounts/${String(dup.id)}`).catch(() => null)
+          ),
+          ...duplicatePrimaryStaff.map((stf) =>
+            deleteRecordPhysicallyFromStore(`staff/${String(stf.id)}`).catch(() => null)
+          ),
+        ]);
+
+        console.log(
+          `[PlatformOwner] Physically deleted ${duplicateAccs.length} duplicate owner account(s) and ${duplicatePrimaryStaff.length} staff duplicate(s) for ${PRIMARY_PLATFORM_OWNER_PHONE}.`
+        );
+      }
+
       if (ownerRidsToRemove.size > 0) {
         const deletedKeys = await deleteRestaurantFamilyByIds(ownerRidsToRemove);
         console.log(
           `[PlatformOwner] Removed ${ownerRidsToRemove.size} menu(s) (${deletedKeys} records) previously linked to ${PRIMARY_PLATFORM_OWNER_PHONE}.`
         );
+      }
+
+      if (promotedCount > 0 || duplicateAccs.length > 0) {
+        await recordChangeLog({
+          action: 'توحيد حساب مالك المنصة وحذف التكرارات',
+          entityType: 'accounts',
+          entityId: canonicalId,
+          actor: PRIMARY_PLATFORM_OWNER_PHONE,
+          details: `الاحتفاظ بحساب واحد فقط (${canonicalId}) للمالك ${PRIMARY_PLATFORM_OWNER_PHONE} وحذف ${duplicateAccs.length} حساباً مكرراً من قاعدة البيانات`,
+          type: 'auth',
+        }).catch(() => {});
       }
 
       return { promotedCount, matchedIds };

@@ -31,7 +31,9 @@ import {
 } from './db/mysql.ts';
 import {
   CAP_BURGER_ACCOUNT_ID,
+  ensureCapBurgerAdminAccount,
   ensurePlatformDataPersistedToMysql,
+  ensurePrimaryPlatformOwnerAccount,
   isCapBurgerAdminPhone,
   isPrimaryPlatformOwnerPhone,
 } from './owner-bootstrap.ts';
@@ -722,7 +724,25 @@ function buildAdminAccountsView(
       };
     });
 
-  const combined = [...accountEntries, ...standaloneRestaurantEntries, ...telegramOnlyEntries].sort((a, b) => {
+  const dedupedAccountEntries: typeof accountEntries = [];
+  let seenPrimaryOwnerEntry = false;
+  const sortedAccountEntries = [...accountEntries].sort((a, b) => {
+    const aCanon = a.id === PROTECTED_OWNER_ACCOUNT_ID ? 0 : 1;
+    const bCanon = b.id === PROTECTED_OWNER_ACCOUNT_ID ? 0 : 1;
+    if (aCanon !== bCanon) return aCanon - bCanon;
+    return 0;
+  });
+  for (const entry of sortedAccountEntries) {
+    const isPrim =
+      entry.id === PROTECTED_OWNER_ACCOUNT_ID || isPrimaryPlatformOwnerPhone(entry.phone);
+    if (isPrim) {
+      if (seenPrimaryOwnerEntry) continue;
+      seenPrimaryOwnerEntry = true;
+    }
+    dedupedAccountEntries.push(entry);
+  }
+
+  const combined = [...dedupedAccountEntries, ...standaloneRestaurantEntries, ...telegramOnlyEntries].sort((a, b) => {
     if (a.isProtected && !b.isProtected) return -1;
     if (!a.isProtected && b.isProtected) return 1;
     return (b.registrationDate || '').localeCompare(a.registrationDate || '');
@@ -1008,6 +1028,10 @@ export function createAdminRouter(): Router {
     try {
       await ensureMysqlPersistenceReady().catch(() => null);
       const forceRefresh = req.query.refresh !== '0';
+      await Promise.all([
+        ensurePrimaryPlatformOwnerAccount({ forceRead: forceRefresh }),
+        ensureCapBurgerAdminAccount({ forceRead: forceRefresh }),
+      ]).catch(() => null);
       const [accountsRes, restaurantsRes, catsRes, itemsRes, ordersRes, telegramUsers] = await Promise.all([
         readPrefixFromStore<StoredAccountRecord>('accounts/', { force: forceRefresh }),
         readPrefixFromStore<StoredRestaurantRecord>('restaurants/', { force: forceRefresh }),
